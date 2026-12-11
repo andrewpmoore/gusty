@@ -12,6 +12,7 @@ import math
 import numpy as np
 import xarray as xr
 import cfgrib
+from dwd_icon import IconForecast
 
 # --- CONFIGURATION REGISTRY ---
 NOAA_CONFIG = {
@@ -1763,75 +1764,7 @@ def download_aigfs_grib(date_str, run_hour, forecast_hour, output_path):
     print(f"      ❌ Failed to download NOAA AIGFS for GFS run {date_str} {run_hour}z, step +{forecast_hour}h")
     return False
 
-def download_icon_parameter(
-    date_str,
-    run_hour,
-    forecast_hour,
-    parameter,
-    file_parameter,
-    output_path,
-):
-    """Download one compact ICON-EU regular-lat-lon parameter."""
-    base_url = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
-    bz2_path = output_path + ".bz2"
-    dt = datetime.datetime.strptime(date_str + run_hour, "%Y%m%d%H")
-    
-    for i in range(5):
-        try_dt = dt - datetime.timedelta(hours=6 * i)
-        try_date_str = try_dt.strftime("%Y%m%d%H")
-        try_run = f"{try_dt.hour:02d}"
-        adjusted_step = forecast_hour + (6 * i)
-        
-        url = f"{base_url}/{try_run}/{parameter}/icon-eu_europe_regular-lat-lon_single-level_{try_date_str}_{adjusted_step:03d}_{file_parameter}.grib2.bz2"
-        
-        print(f"      Trying DWD ICON-EU URL: {url}")
-        res = requests.get(url, stream=True, timeout=30)
-        if res.status_code == 200:
-            with open(bz2_path, "wb") as f:
-                for chunk in res.iter_content(chunk_size=65536):
-                    f.write(chunk)
-            
-            # Decompress bz2
-            import bz2
-            try:
-                with bz2.open(bz2_path, "rb") as source, open(output_path, "wb") as dest:
-                    dest.write(source.read())
-                if os.path.exists(bz2_path):
-                    os.remove(bz2_path)
-                print(f"      ✅ Downloaded ICON-EU {parameter} from {try_date_str}z (+{adjusted_step}h)")
-                return True
-            except Exception as decompress_err:
-                print(f"      ⚠️ Decompress error for DWD ICON-EU: {decompress_err}")
-                if os.path.exists(bz2_path):
-                    os.remove(bz2_path)
-                continue
-        elif res.status_code == 404:
-            continue
-        else:
-            print(f"      ⚠️ DWD ICON-EU HTTP status {res.status_code}")
-            
-    print(f"      ❌ Failed ICON-EU {parameter} for {date_str} {run_hour}z +{forecast_hour}h")
-    return False
-
-def download_icon_grib(date_str, run_hour, forecast_hour, output_path):
-    return download_icon_parameter(
-        date_str,
-        run_hour,
-        forecast_hour,
-        "t_2m",
-        "T_2M",
-        output_path,
-    )
-
-def load_single_model_field(path, target):
-    datasets = []
-    try:
-        datasets = cfgrib.open_datasets(path, backend_kwargs={"indexpath": ""})
-        field = first_data_array(datasets[0]) if datasets else None
-        return _aligned_field(field, target)
-    finally:
-        for ds in datasets:
-            ds.close()
+ICON_FORECAST = IconForecast()
 
 def icon_weather_code_grid(weather_code, cloud_cover, target):
     """Map ICON's WMO present-weather number to Gusty condition IDs."""
@@ -1887,7 +1820,6 @@ def process_multi_model_variance(date_str, run_hour, forecast_hour, gfs_grib_pat
     ifs_path = os.path.join(OUTPUT_DIR, f"temp_variance_ifs_{forecast_hour}.grib2")
     aifs_path = os.path.join(OUTPUT_DIR, f"temp_variance_aifs_{forecast_hour}.grib2")
     aigfs_path = os.path.join(OUTPUT_DIR, f"temp_variance_aigfs_{forecast_hour}.grib2")
-    icon_path = os.path.join(OUTPUT_DIR, f"temp_variance_icon_{forecast_hour}.grib2")
 
     all_download_jobs = {
         "ifs": lambda: download_ecmwf_grib(
@@ -1901,8 +1833,9 @@ def process_multi_model_variance(date_str, run_hour, forecast_hour, gfs_grib_pat
         ),
     }
     if forecast_hour <= 120:
-        all_download_jobs["icon"] = lambda: download_icon_grib(
-            date_str, run_hour, forecast_hour, icon_path
+        all_download_jobs["icon"] = lambda: ICON_FORECAST.fetch(
+            datetime.datetime.strptime(date_str + run_hour, "%Y%m%d%H"),
+            forecast_hour, gfs_temp,
         )
     download_jobs = {
         name: job for name, job in all_download_jobs.items()
@@ -1981,72 +1914,27 @@ def process_multi_model_variance(date_str, run_hour, forecast_hour, gfs_grib_pat
         finally:
             if os.path.exists(aigfs_path): os.remove(aigfs_path)
             
-    # DWD ICON-EU ends at 120 hours; the global models continue to day 14.
-    if downloads.get("icon"):
-        try:
-            ds = xr.open_dataset(icon_path, engine='cfgrib')
-            ds = normalize_dataset_coordinates(ds)
-            temp = first_data_array(ds)  # Keep in Kelvin
-            temp_aligned = sanitize_temperature_kelvin(
-                temp.interp_like(gfs_temp, method='linear')
-            )
-            models_temps["icon"] = temp_aligned.load()
-            provider_fields["icon"] = extract_provider_fields(
-                "icon", icon_path, gfs_temp, models_temps["icon"]
-            )
-            icon_supplements = {
-                "cloud_cover": ("clct", "CLCT"),
-                "precipitation": ("tot_prec", "TOT_PREC"),
-                "snowfall": ("snow_gsp", "SNOW_GSP"),
-                "weather_code": ("ww", "WW"),
-            }
-            loaded_supplements = {}
-            for field_name, (parameter, file_parameter) in icon_supplements.items():
-                supplement_path = os.path.join(
-                    OUTPUT_DIR,
-                    f"temp_provider_icon_{parameter}_{forecast_hour}.grib2",
-                )
-                try:
-                    if download_icon_parameter(
-                        date_str,
-                        run_hour,
-                        forecast_hour,
-                        parameter,
-                        file_parameter,
-                        supplement_path,
-                    ):
-                        loaded_supplements[field_name] = load_single_model_field(
-                            supplement_path, gfs_temp
-                        )
-                finally:
-                    if os.path.exists(supplement_path):
-                        os.remove(supplement_path)
-
-            icon_fields = provider_fields["icon"]
-            cloud = loaded_supplements.get("cloud_cover")
+    icon_fields = downloads.get("icon")
+    if icon_fields:
+        temperature = sanitize_temperature_kelvin(icon_fields["temperature"])
+        if np.isfinite(temperature.values).any():
+            icon_fields["temperature"] = temperature
+            models_temps["icon"] = temperature
+            cloud = icon_fields.get("cloud_cover")
             if cloud is not None:
-                icon_fields["cloud_cover"] = xr.where(
-                    cloud > 1.5, cloud / 100.0, cloud
-                ).clip(0, 1)
+                if cloud.attrs.get("units") == "%":
+                    cloud = cloud / 100.0
+                cloud = cloud.clip(0, 1)
+                icon_fields["cloud_cover"] = cloud
             for field_name in ("precipitation", "snowfall"):
-                field = loaded_supplements.get(field_name)
-                if field is not None:
-                    field = _interval_accumulation(
-                        "icon", field_name, field, field.attrs
-                    )
-                    normalized = _precipitation_mm(field)
+                if field_name in icon_fields:
+                    normalized = _precipitation_mm(icon_fields[field_name])
                     normalized.attrs["units"] = "mm"
                     icon_fields[field_name] = normalized
             icon_fields["condition_code"] = icon_weather_code_grid(
-                loaded_supplements.get("weather_code"),
-                cloud,
-                gfs_temp,
-            )
-            ds.close()
-        except Exception as e:
-            print(f"      ⚠️ Error processing DWD ICON-EU: {e}")
-        finally:
-            if os.path.exists(icon_path): os.remove(icon_path)
+                icon_fields.pop("weather_code", None), cloud, gfs_temp
+            ).where(np.isfinite(temperature))
+            provider_fields["icon"] = icon_fields
 
     gfs_ds.close()
     for source_ds in gfs_source_datasets:
